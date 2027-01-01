@@ -1,0 +1,446 @@
+/// `blood-web` v4 popup island for bloodblock.
+/// Compiles to a freestanding, zero-import `wasm32-unknown-unknown` module
+/// exporting `bw_call`. Communicates with the MV3 background service worker via
+/// `blood-web`'s `Cmds.storage_get` / `Cmds.storage_set` bridged by `popup-bridge.js`.
+namespace bloodblock
+
+pub const STATE_KEY: str = "bloodblock:state"
+pub const CMD_KEY: str = "bloodblock:cmd"
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum Tab {
+    @std.Default(default)
+    Log
+    Rules
+    Allowlist
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct PopupState {
+    pub store: Store
+    pub tab: Tab
+    pub needle_draft: str
+    pub needle_dirty: bool
+    pub allow_draft: str
+    pub test_draft: str
+    pub loaded: bool
+}
+
+pub enum Msg {
+    StateLoaded(Option<str>)
+    Refresh
+    SetTab(Tab)
+    ToggleEnabled
+    SetDryRun(bool)
+    SetHideTweets(bool)
+    SetCaseSensitive(bool)
+    SetWholeWord(bool)
+    SetIncludeQuotes(bool)
+    SetDelay(u64)
+    NeedleDraft(str)
+    SaveNeedle(web.Form)
+    AllowDraft(str)
+    AddAllow(web.Form)
+    RemoveAllow(str)
+    ForgetHandle(str)
+    ClearLog
+    ResetStats
+    TestDraft(str)
+}
+
+pub fn init_popup(move _p: ()) -> PopupState {
+    let store = Store.defaults()
+    let needle = store.settings.needle.clone()
+    PopupState {
+        store: move store,
+        tab: .Log,
+        needle_draft: move needle,
+        needle_dirty: false,
+        allow_draft: "",
+        test_draft: "",
+        loaded: false,
+    }
+}
+
+pub fn on_mount_popup(mut _s: PopupState, _env: web.Env, mut cmds: web.Cmds<Msg>) {
+    cmds.storage_get(STATE_KEY)
+}
+
+pub fn listen_popup(_s: PopupState, mut sub: web.Subs<Msg>) {
+    sub.storage(STATE_KEY, { move val => .StateLoaded(move val) })
+    sub.every("poll-state", std.time.millis(750i64), .Refresh)
+}
+
+priv fn dispatch_cmd(mut s: PopupState, cmd: PopupCmd, mut cmds: web.Cmds<Msg>) {
+    apply_cmd(mut s.store, cmd)
+    let encoded = std.json.encode(cmd)
+    cmds.storage_set(CMD_KEY, encoded)
+    cmds.storage_set(STATE_KEY, std.json.encode(s.store))
+}
+
+pub fn on_popup(mut s: PopupState, move msg: Msg, mut cmds: web.Cmds<Msg>) {
+    match move msg {
+        .StateLoaded(maybe) => {
+            if maybe is .Some(raw) {
+                if !raw.is_empty() {
+                    let parsed = try { std.json.decode<Store>(raw)? }
+                    if parsed is .Ok(next) {
+                        if !s.needle_dirty {
+                            s.needle_draft = next.settings.needle.clone()
+                        }
+                        s.store = move next
+                        s.loaded = true
+                    }
+                }
+            }
+        },
+        .Refresh => {
+            cmds.storage_get(STATE_KEY)
+            cmds.skip_draw()
+        },
+        .SetTab(t) => { s.tab = t },
+        .ToggleEnabled => {
+            let next = !s.store.settings.enabled
+            dispatch_cmd(mut s, PopupCmd { kind: "set_enabled", flag: next }, mut cmds)
+        },
+        .SetDryRun(v) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_dry_run", flag: v }, mut cmds)
+        },
+        .SetHideTweets(v) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_hide_tweets", flag: v }, mut cmds)
+        },
+        .SetCaseSensitive(v) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_case_sensitive", flag: v }, mut cmds)
+        },
+        .SetWholeWord(v) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_whole_word", flag: v }, mut cmds)
+        },
+        .SetIncludeQuotes(v) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_include_quotes", flag: v }, mut cmds)
+        },
+        .SetDelay(ms) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "set_delay_ms", num: ms }, mut cmds)
+        },
+        .NeedleDraft(val) => {
+            s.needle_draft = move val
+            s.needle_dirty = true
+        },
+        .SaveNeedle(form) => {
+            let raw = if !s.needle_draft.trim().is_empty() {
+                s.needle_draft.clone()
+            } else {
+                form.get("needle") ?? ""
+            }
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                s.needle_draft = trimmed.clone()
+                s.needle_dirty = false
+                dispatch_cmd(mut s, PopupCmd { kind: "set_needle", text: trimmed.clone() }, mut cmds)
+            }
+        },
+        .AllowDraft(val) => { s.allow_draft = move val },
+        .AddAllow(form) => {
+            let raw = if !s.allow_draft.trim().is_empty() {
+                s.allow_draft.clone()
+            } else {
+                form.get("handle") ?? ""
+            }
+            let h = normalize_handle(raw)
+            if !h.is_empty() {
+                s.allow_draft = ""
+                dispatch_cmd(mut s, PopupCmd { kind: "add_allow", text: h }, mut cmds)
+            }
+        },
+        .RemoveAllow(h) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "remove_allow", text: h }, mut cmds)
+        },
+        .ForgetHandle(h) => {
+            dispatch_cmd(mut s, PopupCmd { kind: "forget_handle", text: h }, mut cmds)
+        },
+        .ClearLog => {
+            dispatch_cmd(mut s, PopupCmd { kind: "clear_log" }, mut cmds)
+        },
+        .ResetStats => {
+            dispatch_cmd(mut s, PopupCmd { kind: "reset_stats" }, mut cmds)
+        },
+        .TestDraft(val) => { s.test_draft = move val },
+    }
+}
+
+priv fn draw_tab_btn(active: Tab, target: Tab, key: str, label: str, mut v: web.View<Msg>) {
+    let cls = if active == target { "tab is-active" } else { "tab" }
+    v.button(key, label, .SetTab(target), class: cls)
+}
+
+priv fn draw_delay_btn(current: u64, target: u64, key: str, label: str, mut v: web.View<Msg>) {
+    let cls = if current == target { "pill-btn is-active" } else { "pill-btn" }
+    v.button(key, label, .SetDelay(target), class: cls)
+}
+
+priv fn status_label(status: str) -> str {
+    if status == "blocked" { "blocked" }
+    else if status == "dry_run" { "dry run" }
+    else if status == "queued" { "queued" }
+    else if status == "failed" { "failed" }
+    else { status.clone() }
+}
+
+priv fn draw_log_tab(s: PopupState, mut v: web.View<Msg>) {
+    v.cls("div", "panel") { v =>
+        if s.store.log.is_empty() {
+            v.cls("div", "empty") { v =>
+                v.cls_text("div", "empty__title", "No matches yet")
+                let hint = "Scroll x.com — any tweet containing \"${s.store.settings.needle}\" will show up here."
+                v.cls_text("div", "empty__sub", hint)
+            }
+        } else {
+            v.cls("div", "panel__bar") { v =>
+                v.cls_text("span", "panel__meta", "${s.store.log.len()} recent")
+                v.button("clear-log", "Clear", .ClearLog, class: "ghost-btn")
+            }
+            v.cls("ul", "log") { v =>
+                for i in 0u64..s.store.log.len() {
+                    let it = s.store.log[i]
+                    let key = "l-${i}-${it.handle}"
+                    let handle = it.handle.clone()
+                    let badge_cls = "badge badge--${it.status}"
+                    v.li(key: key, class: "log__item") { v =>
+                        v.cls("div", "log__top") { v =>
+                            let url = "https://x.com/${it.handle}"
+                            v.link(url, class: "log__handle") { v =>
+                                v.attr("target", "_blank")
+                                v.attr("rel", "noopener noreferrer")
+                                v.text("@${it.handle}")
+                            }
+                            v.cls("div", "log__right") { v =>
+                                v.cls_text("span", badge_cls, status_label(it.status))
+                                v.button("rm", "×", .ForgetHandle(handle.clone()), class: "icon-btn", label: "Forget handle")
+                            }
+                        }
+                        if !it.snippet.is_empty() {
+                            v.cls_text("p", "log__snippet", it.snippet)
+                        }
+                        if !it.detail.is_empty() || !it.ts.is_empty() {
+                            let meta = if !it.detail.is_empty() && !it.ts.is_empty() {
+                                "${it.ts} · ${it.detail}"
+                            } else if !it.detail.is_empty() {
+                                it.detail.clone()
+                            } else {
+                                it.ts.clone()
+                            }
+                            v.cls_text("div", "log__meta", meta)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rules_tab(s: PopupState, mut v: web.View<Msg>) {
+    let cfg = s.store.settings
+    v.cls("div", "panel panel--rules") { v =>
+        v.cls("div", "group") { v =>
+            v.cls_text("div", "group__label", "Match string")
+            v.form("needle-form", "#needle", { move f => .SaveNeedle(move f) }) { v =>
+                v.class("row-form")
+                v.field("needle", "Match string", s.needle_draft,
+                    name: "needle",
+                    class: "input",
+                    placeholder: "blood",
+                ) { move val => .NeedleDraft(move val) }
+                v.submit("Save", class: "btn")
+            }
+        }
+
+        v.cls("div", "group") { v =>
+            v.cls_text("div", "group__label", "Behavior")
+            v.cls("label", "check") { v =>
+                v.checkbox("dry", "Dry run", cfg.dry_run) { on => .SetDryRun(on) }
+                v.cls("span", "check__text") { v =>
+                    v.cls_text("span", "check__title", "Dry run")
+                    v.cls_text("span", "check__sub", "Log (and optionally hide) without blocking")
+                }
+            }
+            v.cls("label", "check") { v =>
+                v.checkbox("hide", "Hide matching tweets", cfg.hide_tweets) { on => .SetHideTweets(on) }
+                v.cls("span", "check__text") { v =>
+                    v.cls_text("span", "check__title", "Collapse matching tweets")
+                    v.cls_text("span", "check__sub", "Replace with a quiet one-line notice")
+                }
+            }
+            v.cls("label", "check") { v =>
+                v.checkbox("cs", "Case sensitive", cfg.case_sensitive) { on => .SetCaseSensitive(on) }
+                v.cls("span", "check__text") { v =>
+                    v.cls_text("span", "check__title", "Case sensitive")
+                    v.cls_text("span", "check__sub", "Only match exact letter casing")
+                }
+            }
+            v.cls("label", "check") { v =>
+                v.checkbox("ww", "Whole word only", cfg.whole_word) { on => .SetWholeWord(on) }
+                v.cls("span", "check__text") { v =>
+                    v.cls_text("span", "check__title", "Whole word only")
+                    v.cls_text("span", "check__sub", "Skip substrings like \"bloodhound\"")
+                }
+            }
+            v.cls("label", "check") { v =>
+                v.checkbox("qt", "Include quoted tweets", cfg.include_quotes) { on => .SetIncludeQuotes(on) }
+                v.cls("span", "check__text") { v =>
+                    v.cls_text("span", "check__title", "Include quoted tweets")
+                    v.cls_text("span", "check__sub", "Also block people quoting a matching tweet")
+                }
+            }
+        }
+
+        v.cls("div", "group") { v =>
+            v.cls_text("div", "group__label", "Delay between blocks")
+            v.cls("div", "pills") { v =>
+                draw_delay_btn(cfg.delay_ms, 1000u64, "d-1", "1s", mut v)
+                draw_delay_btn(cfg.delay_ms, 1500u64, "d-15", "1.5s", mut v)
+                draw_delay_btn(cfg.delay_ms, 3000u64, "d-3", "3s", mut v)
+                draw_delay_btn(cfg.delay_ms, 5000u64, "d-5", "5s", mut v)
+            }
+        }
+
+        v.cls("div", "group") { v =>
+            v.cls_text("div", "group__label", "Test a tweet (live in WASM)")
+            v.field("tester", "Test a tweet", s.test_draft,
+                name: "tester",
+                class: "input",
+                placeholder: "Paste tweet text to test...",
+            ) { move val => .TestDraft(move val) }
+            if !s.test_draft.is_empty() {
+                let hit = matches_text(s.test_draft, cfg.needle, cfg.case_sensitive, cfg.whole_word)
+                if hit {
+                    v.cls_text("div", "verdict verdict--hit", "MATCH — would block author")
+                } else {
+                    v.cls_text("div", "verdict verdict--clean", "CLEAN — no match")
+                }
+            }
+        }
+
+        v.cls("div", "panel__bar panel__bar--end") { v =>
+            v.button("reset-stats", "Reset counters & log", .ResetStats, class: "ghost-btn")
+        }
+    }
+}
+
+priv fn draw_allow_tab(s: PopupState, mut v: web.View<Msg>) {
+    v.cls("div", "panel") { v =>
+        v.form("allow-form", "#allow", { move f => .AddAllow(move f) }) { v =>
+            v.class("row-form")
+            v.field("handle", "Handle to allowlist", s.allow_draft,
+                name: "handle",
+                class: "input",
+                placeholder: "@forloopcodes",
+            ) { move val => .AllowDraft(move val) }
+            v.submit("Add", class: "btn")
+        }
+        if !s.store.self_handle.is_empty() {
+            v.cls_text("div", "hint", "Your account (@${s.store.self_handle}) is always skipped.")
+        } else {
+            v.cls_text("div", "hint", "Your own signed-in account is automatically skipped.")
+        }
+        if s.store.settings.allowlist.is_empty() {
+            v.cls("div", "empty empty--compact") { v =>
+                v.cls_text("div", "empty__sub", "No allowlisted accounts. Nobody is safe.")
+            }
+        } else {
+            v.cls("ul", "allow") { v =>
+                for i in 0u64..s.store.settings.allowlist.len() {
+                    let h = s.store.settings.allowlist[i]
+                    let key = "a-${h}"
+                    let h_rm = h.clone()
+                    v.li(key: key, class: "allow__item") { v =>
+                        v.cls_text("span", "allow__handle", "@${h}")
+                        v.button("rm", "×", .RemoveAllow(h_rm.clone()), class: "icon-btn", label: "Remove from allowlist")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_popup(s: PopupState, mut v: web.View<Msg>) {
+    let cfg = s.store.settings
+    let mode_cls = if !cfg.enabled {
+        "status status--paused"
+    } else if cfg.dry_run {
+        "status status--dry"
+    } else {
+        "status status--armed"
+    }
+    let mode_text = if !cfg.enabled {
+        "PAUSED"
+    } else if cfg.dry_run {
+        "DRY RUN"
+    } else {
+        "ARMED"
+    }
+    let toggle_label = if cfg.enabled { "Pause" } else { "Enable" }
+    let toggle_cls = if cfg.enabled { "power is-on" } else { "power" }
+
+    v.cls("div", "app") { v =>
+        v.cls("header", "head") { v =>
+            v.cls("div", "brand") { v =>
+                v.cls_text("span", "brand__dot", "")
+                v.cls_text("h1", "brand__name", "bloodblock")
+                v.cls_text("span", mode_cls, mode_text)
+            }
+            v.button("toggle", toggle_label, .ToggleEnabled, class: toggle_cls)
+        }
+
+        v.cls("div", "stats") { v =>
+            v.cls("div", "stat") { v =>
+                v.cls_text("div", "stat__val stat__val--red", "${s.store.blocked_count}")
+                v.cls_text("div", "stat__lbl", "blocked")
+            }
+            v.cls("div", "stat") { v =>
+                let mid_val = if cfg.dry_run { s.store.dry_run_count } else { s.store.matched }
+                let mid_lbl = if cfg.dry_run { "would block" } else { "matched" }
+                v.cls_text("div", "stat__val", "${mid_val}")
+                v.cls_text("div", "stat__lbl", mid_lbl)
+            }
+            v.cls("div", "stat") { v =>
+                v.cls_text("div", "stat__val", "${s.store.scanned}")
+                v.cls_text("div", "stat__lbl", "scanned")
+            }
+        }
+
+        if s.store.queue_len > 0u64 {
+            v.cls_text("div", "queue-bar", "Blocking queue: ${s.store.queue_len} pending...")
+        }
+
+        v.cls("nav", "tabs") { v =>
+            draw_tab_btn(s.tab, .Log, "t-log", "Log", mut v)
+            draw_tab_btn(s.tab, .Rules, "t-rules", "Rules", mut v)
+            let allow_lbl = if cfg.allowlist.is_empty() {
+                "Allowlist"
+            } else {
+                "Allowlist (${cfg.allowlist.len()})"
+            }
+            draw_tab_btn(s.tab, .Allowlist, "t-allow", allow_lbl, mut v)
+        }
+
+        match s.tab {
+            .Log => draw_log_tab(s, mut v),
+            .Rules => draw_rules_tab(s, mut v),
+            .Allowlist => draw_allow_tab(s, mut v),
+        }
+
+        v.cls("footer", "foot") { v =>
+            v.cls_text("span", "foot__text", "written in blood + blood-web · 0-import wasm")
+        }
+    }
+}
+
+pub fn popup_app() -> web.App<PopupState, Msg> {
+    web.App.from("bloodblock", init_popup, draw_popup, on_popup)
+        .on_mount(on_mount_popup)
+        .listen(listen_popup)
+}
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.host.dispatch(popup_app(), op, h, arg, input, mut out)
+}

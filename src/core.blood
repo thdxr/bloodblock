@@ -1,0 +1,444 @@
+/// Core matching, state, and command logic for bloodblock.
+/// Pure Blood (`caps: []`, zero `unsafe`), shared between the background WASM
+/// engine (`bb_call`) and the `blood-web` popup island (`bw_call`).
+namespace bloodblock
+
+pub const MAX_LOG_ENTRIES: u64 = 100u64
+pub const MAX_BLOCKED_HANDLES: u64 = 5000u64
+pub const MAX_SNIPPET_BYTES: u64 = 140u64
+
+@derive(Eq, Show, std.Json, web.Wire)
+pub struct Settings {
+    pub enabled: bool = true
+    pub dry_run: bool = false
+    pub needle: str = "blood"
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub hide_tweets: bool = true
+    pub include_quotes: bool = false
+    pub delay_ms: u64 = 1500u64
+    pub allowlist: Vec<str> = []
+}
+
+pub fn Settings.defaults() -> Settings {
+    Settings {
+        enabled: true,
+        dry_run: false,
+        needle: "blood",
+        case_sensitive: false,
+        whole_word: false,
+        hide_tweets: true,
+        include_quotes: false,
+        delay_ms: 1500u64,
+        allowlist: [],
+    }
+}
+
+@derive(Eq, Show, Default, std.Json, web.Wire)
+pub struct LogEntry {
+    pub handle: str = ""
+    pub snippet: str = ""
+    pub tweet_id: str = ""
+    /// "blocked" | "dry_run" | "queued" | "failed"
+    pub status: str = ""
+    pub ts: str = ""
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, std.Json, web.Wire)
+pub struct Store {
+    pub settings: Settings = Settings.defaults()
+    pub scanned: u64 = 0u64
+    pub matched: u64 = 0u64
+    pub blocked_count: u64 = 0u64
+    pub dry_run_count: u64 = 0u64
+    pub failed_count: u64 = 0u64
+    pub queue_len: u64 = 0u64
+    pub self_handle: str = ""
+    pub blocked: Vec<str> = []
+    pub log: Vec<LogEntry> = []
+}
+
+pub fn Store.defaults() -> Store {
+    Store {
+        settings: Settings.defaults(),
+        scanned: 0u64,
+        matched: 0u64,
+        blocked_count: 0u64,
+        dry_run_count: 0u64,
+        failed_count: 0u64,
+        queue_len: 0u64,
+        self_handle: "",
+        blocked: [],
+        log: [],
+    }
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct Candidate {
+    pub handle: str = ""
+    pub text: str = ""
+    pub quote_text: str = ""
+    pub tweet_id: str = ""
+    pub self_handle: str = ""
+    pub ts: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct Decision {
+    /// "block" | "dry_run" | "hide_only" | "ignore"
+    pub action: str = "ignore"
+    pub handle: str = ""
+    pub reason: str = ""
+    pub snippet: str = ""
+    pub hide: bool = false
+    pub delay_ms: u64 = 1500u64
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct Outcome {
+    pub handle: str = ""
+    pub tweet_id: str = ""
+    pub snippet: str = ""
+    /// "blocked" | "failed"
+    pub status: str = ""
+    pub ts: str = ""
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct PopupCmd {
+    pub kind: str = ""
+    pub flag: bool = false
+    pub text: str = ""
+    pub num: u64 = 0u64
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn is_handle_byte(b: u8) -> bool {
+    is_word_byte(b)
+}
+
+/// Normalizes an X/Twitter handle: trims whitespace, strips a leading `@`,
+/// ASCII-lowercases, and verifies it contains only `[a-z0-9_]` (1..=30 bytes).
+/// Returns `""` if invalid.
+pub fn normalize_handle(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let start: u64 = if n > 0u64 && trimmed.byte(0u64) == 64u8 { 1u64 } else { 0u64 }
+    if n <= start { return "" }
+    let len = n - start
+    if len > 30u64 { return "" }
+    let out = Vec.with_capacity<u8>(len)
+    for i in start..n {
+        let b = ascii_lower(trimmed.byte(i))
+        if !is_handle_byte(b) { return "" }
+        out.push(b)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Returns true if `needle` appears in `text` (with optional ASCII case
+/// sensitivity and ASCII word-boundary checking).
+pub fn matches_text(text: str, needle: str, case_sensitive: bool, whole_word: bool) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return false }
+    let tlen = text.len()
+    if tlen < nlen { return false }
+
+    let limit = tlen - nlen + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..nlen {
+            let a = if case_sensitive { text.byte(i + j) } else { ascii_lower(text.byte(i + j)) }
+            let b = if case_sensitive { needle.byte(j) } else { ascii_lower(needle.byte(j)) }
+            if a != b {
+                ok = false
+                break
+            }
+        }
+        if !ok { continue }
+        if whole_word {
+            let left_ok = if i == 0u64 { true } else { !is_word_byte(text.byte(i - 1u64)) }
+            let end = i + nlen
+            let right_ok = if end >= tlen { true } else { !is_word_byte(text.byte(end)) }
+            if !left_ok || !right_ok { continue }
+        }
+        return true
+    }
+    false
+}
+
+/// Collapses ASCII whitespace runs to single spaces and truncates cleanly on a
+/// UTF-8 character boundary.
+pub fn make_snippet(text: str, max_bytes: u64) -> str {
+    let tlen = text.len()
+    let out = Vec.with_capacity<u8>(if tlen < max_bytes { tlen } else { max_bytes + 4u64 })
+    let prev_space = true
+    let truncated = false
+    let i: u64 = 0u64
+    while i < tlen {
+        let b = text.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_ws {
+            if !prev_space {
+                if out.len() + 1u64 > max_bytes {
+                    truncated = true
+                    break
+                }
+                out.push(32u8)
+                prev_space = true
+            }
+            i += 1u64
+            continue
+        }
+        let ch_len: u64 = if b < 128u8 {
+            1u64
+        } else if (b & 224u8) == 192u8 {
+            2u64
+        } else if (b & 240u8) == 224u8 {
+            3u64
+        } else if (b & 248u8) == 240u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if i + ch_len > tlen { break }
+        if out.len() + ch_len > max_bytes {
+            truncated = true
+            break
+        }
+        for k in 0u64..ch_len {
+            out.push(text.byte(i + k))
+        }
+        prev_space = false
+        i += ch_len
+    }
+    if out.len() > 0u64 && out[out.len() - 1u64] == 32u8 {
+        let _ = out.pop() ?? 0u8
+    }
+    let s = std.text.from_utf8(out) ?? ""
+    if truncated { "${s}..." } else { s }
+}
+
+pub fn contains_str(list: [str], target: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+priv fn has_log_status(log: [LogEntry], handle: str, status: str) -> bool {
+    for i in 0u64..log.len() {
+        if log[i].handle == handle && log[i].status == status {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_log(mut store: Store, move entry: LogEntry) {
+    let old = std.mem.replace(mut store.log, [])
+    let next = Vec.with_capacity<LogEntry>(if old.len() + 1u64 < MAX_LOG_ENTRIES { old.len() + 1u64 } else { MAX_LOG_ENTRIES })
+    let handle = entry.handle.clone()
+    let status = entry.status.clone()
+    next.push(move entry)
+    for it in move old {
+        if next.len() >= MAX_LOG_ENTRIES { break }
+        // Replace an earlier "queued" entry for the same handle once resolved.
+        if it.handle == handle && it.status == "queued" && (status == "blocked" || status == "failed") {
+            continue
+        }
+        next.push(move it)
+    }
+    store.log = move next
+}
+
+priv fn add_blocked_handle(mut store: Store, handle: str) {
+    if contains_str(store.blocked, handle) { return }
+    if store.blocked.len() >= MAX_BLOCKED_HANDLES {
+        let _ = try { let _ = store.blocked.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+    }
+    store.blocked.push(handle.clone())
+}
+
+/// Evaluates a single tweet candidate against `store`, updating scan/match
+/// counters and logging `dry_run` or `queued` decisions.
+pub fn evaluate_tweet(mut store: Store, cand: Candidate) -> Decision {
+    let self_norm = normalize_handle(cand.self_handle)
+    if !self_norm.is_empty() {
+        store.self_handle = self_norm.clone()
+    }
+    let delay = store.settings.delay_ms
+    if !store.settings.enabled {
+        return Decision { action: "ignore", handle: "", reason: "disabled", snippet: "", hide: false, delay_ms: delay }
+    }
+
+    let handle = normalize_handle(cand.handle)
+    if handle.is_empty() {
+        return Decision { action: "ignore", handle: "", reason: "invalid_handle", snippet: "", hide: false, delay_ms: delay }
+    }
+
+    store.scanned += 1u64
+
+    if !store.self_handle.is_empty() && handle == store.self_handle {
+        return Decision { action: "ignore", handle, reason: "self", snippet: "", hide: false, delay_ms: delay }
+    }
+
+    if contains_str(store.settings.allowlist, handle) {
+        return Decision { action: "ignore", handle, reason: "allowlisted", snippet: "", hide: false, delay_ms: delay }
+    }
+
+    if contains_str(store.blocked, handle) {
+        let hide = store.settings.hide_tweets
+        let action = if hide { "hide_only" } else { "ignore" }
+        return Decision { action, handle, reason: "already_blocked", snippet: "", hide, delay_ms: delay }
+    }
+
+    let needle = store.settings.needle
+    let cs = store.settings.case_sensitive
+    let ww = store.settings.whole_word
+    let hit_main = matches_text(cand.text, needle, cs, ww)
+    let hit_quote = !hit_main && store.settings.include_quotes && matches_text(cand.quote_text, needle, cs, ww)
+    if !hit_main && !hit_quote {
+        return Decision { action: "ignore", handle, reason: "no_match", snippet: "", hide: false, delay_ms: delay }
+    }
+
+    store.matched += 1u64
+    let source = if hit_main { cand.text } else { cand.quote_text }
+    let snippet = make_snippet(source, MAX_SNIPPET_BYTES)
+    let hide = store.settings.hide_tweets
+
+    if store.settings.dry_run {
+        if !has_log_status(store.log, handle, "dry_run") {
+            store.dry_run_count += 1u64
+            push_log(mut store, LogEntry {
+                handle: handle.clone(),
+                snippet: snippet.clone(),
+                tweet_id: cand.tweet_id.clone(),
+                status: "dry_run",
+                ts: cand.ts.clone(),
+                detail: if hit_quote { "quoted tweet" } else { "" },
+            })
+        }
+        return Decision { action: "dry_run", handle, reason: "matched", snippet, hide, delay_ms: delay }
+    }
+
+    if has_log_status(store.log, handle, "queued") {
+        let action = if hide { "hide_only" } else { "ignore" }
+        return Decision { action, handle, reason: "already_queued", snippet, hide, delay_ms: delay }
+    }
+
+    push_log(mut store, LogEntry {
+        handle: handle.clone(),
+        snippet: snippet.clone(),
+        tweet_id: cand.tweet_id.clone(),
+        status: "queued",
+        ts: cand.ts.clone(),
+        detail: if hit_quote { "quoted tweet" } else { "" },
+    })
+    Decision { action: "block", handle, reason: "matched", snippet, hide, delay_ms: delay }
+}
+
+/// Records the result of executing a block request in the content script.
+pub fn record_outcome(mut store: Store, ev: Outcome) {
+    let handle = normalize_handle(ev.handle)
+    if handle.is_empty() { return }
+    if ev.status == "blocked" {
+        if !contains_str(store.blocked, handle) {
+            store.blocked_count += 1u64
+            add_blocked_handle(mut store, handle)
+        }
+        push_log(mut store, LogEntry {
+            handle,
+            snippet: ev.snippet.clone(),
+            tweet_id: ev.tweet_id.clone(),
+            status: "blocked",
+            ts: ev.ts.clone(),
+            detail: ev.detail.clone(),
+        })
+    } else if ev.status == "failed" {
+        store.failed_count += 1u64
+        push_log(mut store, LogEntry {
+            handle,
+            snippet: ev.snippet.clone(),
+            tweet_id: ev.tweet_id.clone(),
+            status: "failed",
+            ts: ev.ts.clone(),
+            detail: ev.detail.clone(),
+        })
+    }
+}
+
+/// Applies a command dispatched from the `blood-web` popup UI.
+pub fn apply_cmd(mut store: Store, cmd: PopupCmd) {
+    if cmd.kind == "set_enabled" {
+        store.settings.enabled = cmd.flag
+    } else if cmd.kind == "set_dry_run" {
+        store.settings.dry_run = cmd.flag
+    } else if cmd.kind == "set_case_sensitive" {
+        store.settings.case_sensitive = cmd.flag
+    } else if cmd.kind == "set_whole_word" {
+        store.settings.whole_word = cmd.flag
+    } else if cmd.kind == "set_hide_tweets" {
+        store.settings.hide_tweets = cmd.flag
+    } else if cmd.kind == "set_include_quotes" {
+        store.settings.include_quotes = cmd.flag
+    } else if cmd.kind == "set_needle" {
+        let trimmed = cmd.text.trim()
+        if !trimmed.is_empty() {
+            store.settings.needle = trimmed.clone()
+        }
+    } else if cmd.kind == "set_delay_ms" {
+        let clamped = if cmd.num < 500u64 { 500u64 } else if cmd.num > 30000u64 { 30000u64 } else { cmd.num }
+        store.settings.delay_ms = clamped
+    } else if cmd.kind == "add_allow" {
+        let h = normalize_handle(cmd.text)
+        if !h.is_empty() && !contains_str(store.settings.allowlist, h) {
+            store.settings.allowlist.push(move h)
+        }
+    } else if cmd.kind == "remove_allow" {
+        let h = normalize_handle(cmd.text)
+        let old = std.mem.replace(mut store.settings.allowlist, [])
+        let kept: Vec<str> = []
+        for it in move old {
+            if it != h { kept.push(move it) }
+        }
+        store.settings.allowlist = move kept
+    } else if cmd.kind == "forget_handle" {
+        let h = normalize_handle(cmd.text)
+        let old_b = std.mem.replace(mut store.blocked, [])
+        let kept_b: Vec<str> = []
+        for it in move old_b {
+            if it != h { kept_b.push(move it) }
+        }
+        store.blocked = move kept_b
+        let old_l = std.mem.replace(mut store.log, [])
+        let kept_l: Vec<LogEntry> = []
+        for it in move old_l {
+            if it.handle != h { kept_l.push(move it) }
+        }
+        store.log = move kept_l
+    } else if cmd.kind == "clear_log" {
+        store.log = []
+    } else if cmd.kind == "reset_stats" {
+        store.scanned = 0u64
+        store.matched = 0u64
+        store.blocked_count = 0u64
+        store.dry_run_count = 0u64
+        store.failed_count = 0u64
+        store.log = []
+    } else if cmd.kind == "set_queue_len" {
+        store.queue_len = cmd.num
+    }
+}

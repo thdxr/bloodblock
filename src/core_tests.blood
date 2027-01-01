@@ -1,0 +1,148 @@
+/// Pure-Blood unit tests for matching, evaluation, commands, WASM engine, and popup SSR.
+namespace bloodblock
+
+test "normalize_handle strips @, lowercases, and rejects invalid input" {
+    assert normalize_handle("  @ForLoopCodes ") == "forloopcodes"
+    assert normalize_handle("thdxr") == "thdxr"
+    assert normalize_handle("user_123") == "user_123"
+    assert normalize_handle("") == ""
+    assert normalize_handle("@") == ""
+    assert normalize_handle("bad-handle") == ""
+    assert normalize_handle("a/b") == ""
+}
+
+test "matches_text handles substring, case sensitivity, and whole word" {
+    let tweet = "software i will genuinely pay for:\n\na browser extension that blocks every person having the string \"blood\" in their tweet"
+    assert matches_text(tweet, "blood", false, false)
+    assert matches_text(tweet, "blood", true, true)
+    assert matches_text("BLOOD is fast", "blood", false, false)
+    assert !matches_text("BLOOD is fast", "blood", true, false)
+    assert matches_text("bloodhound", "blood", false, false)
+    assert !matches_text("bloodhound", "blood", false, true)
+    assert matches_text("blood-web!", "blood", false, true)
+    assert !matches_text("just a normal tweet", "blood", false, false)
+    assert !matches_text("anything", "", false, false)
+    assert matches_text("🩸 blood 🩸", "blood", false, true)
+}
+
+test "make_snippet collapses whitespace and respects UTF-8 boundaries" {
+    assert make_snippet("  hello\n\tworld  ", 40u64) == "hello world"
+    assert make_snippet("abcdefghij", 5u64) == "abcde..."
+    // 4-byte emoji must not be split mid-codepoint.
+    let s = make_snippet("hi 🩸 there", 5u64)
+    assert s == "hi..."
+}
+
+test "evaluate_tweet blocks @forloopcodes, skips self and allowlist, deduplicates" {
+    let store = Store.defaults()
+    let d1 = evaluate_tweet(mut store, Candidate {
+        handle: "@forloopcodes",
+        text: "a browser extension that blocks every person having the string \"blood\" in their tweet",
+        tweet_id: "2138660563743887470",
+        self_handle: "thdxr",
+        ts: "15:36",
+    })
+    assert d1.action == "block"
+    assert d1.handle == "forloopcodes"
+    assert d1.hide
+    assert store.scanned == 1u64
+    assert store.matched == 1u64
+    assert store.log.len() == 1u64
+    assert store.log[0u64].status == "queued"
+
+    // Second tweet from same user while queued shouldn't re-queue.
+    let d2 = evaluate_tweet(mut store, Candidate {
+        handle: "forloopcodes",
+        text: "still talking about blood",
+        tweet_id: "2",
+    })
+    assert d2.action == "hide_only"
+    assert d2.reason == "already_queued"
+
+    // Record blocked outcome: replaces queued log entry and increments blocked_count.
+    record_outcome(mut store, Outcome {
+        handle: "forloopcodes",
+        tweet_id: "2138660563743887470",
+        snippet: d1.snippet.clone(),
+        status: "blocked",
+        ts: "15:36",
+        detail: "api",
+    })
+    assert store.blocked_count == 1u64
+    assert store.log.len() == 1u64
+    assert store.log[0u64].status == "blocked"
+
+    // Self is never blocked.
+    let d_self = evaluate_tweet(mut store, Candidate {
+        handle: "thdxr",
+        text: "built in blood",
+        tweet_id: "3",
+    })
+    assert d_self.action == "ignore"
+    assert d_self.reason == "self"
+
+    // Allowlist skips.
+    apply_cmd(mut store, PopupCmd { kind: "add_allow", text: "@friend" })
+    let d_allow = evaluate_tweet(mut store, Candidate {
+        handle: "friend",
+        text: "blood-web is neat",
+        tweet_id: "4",
+    })
+    assert d_allow.action == "ignore"
+    assert d_allow.reason == "allowlisted"
+
+    // Quoted tweet ignored by default, matched when include_quotes = true.
+    let d_q1 = evaluate_tweet(mut store, Candidate {
+        handle: "quoter",
+        text: "lol",
+        quote_text: "blood",
+        tweet_id: "5",
+    })
+    assert d_q1.action == "ignore"
+    apply_cmd(mut store, PopupCmd { kind: "set_include_quotes", flag: true })
+    let d_q2 = evaluate_tweet(mut store, Candidate {
+        handle: "quoter",
+        text: "lol",
+        quote_text: "blood",
+        tweet_id: "5",
+    })
+    assert d_q2.action == "block"
+}
+
+test "dry_run logs without queuing a block" {
+    let store = Store.defaults()
+    apply_cmd(mut store, PopupCmd { kind: "set_dry_run", flag: true })
+    let d = evaluate_tweet(mut store, Candidate {
+        handle: "someone",
+        text: "rewrote it in blood",
+        tweet_id: "9",
+    })
+    assert d.action == "dry_run"
+    assert store.dry_run_count == 1u64
+    assert store.blocked_count == 0u64
+}
+
+test "bb_call round-trips JSON and reports required buffer size" {
+    let empty: [u8; 0] = []
+    let tiny: [u8; 4] = [0u8; 4]
+    let need = bb_call(OP_DEFAULT_STORE, empty, mut tiny)
+    assert need > 4u64
+
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = bb_call(OP_DEFAULT_STORE, empty, mut buf)
+    assert n == need
+    let slice = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { slice.push(buf[i]) }
+    let json = std.text.from_utf8(slice)?
+    let store = std.json.decode<Store>(json)?
+    assert store.settings.needle == "blood"
+    assert store.settings.enabled
+}
+
+test "popup renders cleanly via blood-web" {
+    let s = init_popup(())
+    let html = web.render_view<Msg> { v => draw_popup(s, mut v) }
+    assert html.contains("bloodblock")
+    assert html.contains("ARMED")
+    assert html.contains("No matches yet")
+}

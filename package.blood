@@ -1,0 +1,20 @@
+/// bloodblock: a browser extension that blocks every person with "blood" in their tweet.
+/// Pure Blood (caps: [], zero unsafe) + blood-web, compiled to freestanding zero-import WASM.
+Package {
+    name: "bloodblock"
+    src: "src"
+    entry: "bloodblock.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call", "bb_call"] }
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "6584f92cfdea503d8c436a8d6c6c21040738aab4"
+                path: "pkg/web"
+            }
+        }
+    ]
+}

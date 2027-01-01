@@ -1,0 +1,92 @@
+/// Stateless zero-import WASM entry point (`bb_call`) used by the MV3 background
+/// service worker. Uses the same `blood_alloc` / `blood_free` slice ABI as `blood-web`.
+/// If the encoded JSON reply exceeds `out.len()`, returns the required byte length
+/// without writing so the caller can grow `out` and retry.
+namespace bloodblock
+
+pub const OP_DEFAULT_STORE: u32 = 1u32
+pub const OP_EVAL_TWEET: u32 = 2u32
+pub const OP_RECORD_OUTCOME: u32 = 3u32
+pub const OP_APPLY_CMD: u32 = 4u32
+pub const OP_MATCH_TEST: u32 = 5u32
+
+@derive(std.Json)
+pub struct EvalReq {
+    pub store: Store
+    pub candidate: Candidate
+}
+
+@derive(std.Json)
+pub struct EvalResp {
+    pub store: Store
+    pub decision: Decision
+}
+
+@derive(std.Json)
+pub struct OutcomeReq {
+    pub store: Store
+    pub outcome: Outcome
+}
+
+@derive(std.Json)
+pub struct CmdReq {
+    pub store: Store
+    pub cmd: PopupCmd
+}
+
+@derive(std.Json)
+pub struct MatchReq {
+    pub text: str
+    pub settings: Settings
+}
+
+@derive(std.Json)
+pub struct MatchResp {
+    pub matched: bool
+    pub snippet: str
+}
+
+priv fn write_reply(reply: str, mut out: [u8]) -> u64 {
+    let need = reply.len()
+    if need > out.len() { return need }
+    for i in 0u64..need {
+        out[i] = reply.byte(i)
+    }
+    need
+}
+
+@export("bb_call")
+pub fn bb_call(op: u32, input: [u8], mut out: [u8]) -> u64 {
+    if op == OP_DEFAULT_STORE {
+        return write_reply(std.json.encode(Store.defaults()), mut out)
+    }
+    let owned = Vec.with_capacity<u8>(input.len())
+    for i in 0u64..input.len() { owned.push(input[i]) }
+    let .Ok(raw) = try { std.text.from_utf8(owned)? } else { return 0u64 }
+    if op == OP_EVAL_TWEET {
+        let req = std.json.decode<EvalReq>(raw) catch { std.json.Bad { .. } => return 0u64 }
+        let store = move req.store
+        let decision = evaluate_tweet(mut store, req.candidate)
+        let resp = EvalResp { store: move store, decision: move decision }
+        return write_reply(std.json.encode(resp), mut out)
+    }
+    if op == OP_RECORD_OUTCOME {
+        let req = std.json.decode<OutcomeReq>(raw) catch { std.json.Bad { .. } => return 0u64 }
+        let store = move req.store
+        record_outcome(mut store, req.outcome)
+        return write_reply(std.json.encode(store), mut out)
+    }
+    if op == OP_APPLY_CMD {
+        let req = std.json.decode<CmdReq>(raw) catch { std.json.Bad { .. } => return 0u64 }
+        let store = move req.store
+        apply_cmd(mut store, req.cmd)
+        return write_reply(std.json.encode(store), mut out)
+    }
+    if op == OP_MATCH_TEST {
+        let req = std.json.decode<MatchReq>(raw) catch { std.json.Bad { .. } => return 0u64 }
+        let matched = matches_text(req.text, req.settings.needle, req.settings.case_sensitive, req.settings.whole_word)
+        let snippet = make_snippet(req.text, MAX_SNIPPET_BYTES)
+        return write_reply(std.json.encode(MatchResp { matched, snippet }), mut out)
+    }
+    0u64
+}
