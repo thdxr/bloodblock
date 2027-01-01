@@ -59,6 +59,7 @@ Requires [Blood `0.0.29`](https://github.com/anomalyco/blood/releases/tag/v0.0.2
 ```sh
 ./scripts/build.sh
 bun scripts/test-wasm.mjs
+node scripts/test-extension.mjs
 ```
 
 To point at a specific compiler binary or re-sync the `blood-web` runtime JS bundles:
