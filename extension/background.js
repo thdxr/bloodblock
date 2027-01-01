@@ -85,7 +85,46 @@ async function readStore(call) {
   return fresh;
 }
 
-async function writeStore(store) {
+// Blocks waiting in some tab's queue, and failure counts. Session storage
+// survives service worker restarts but not browser restarts.
+const MAX_FAILURES = 3;
+
+async function readSession() {
+  const data = await chrome.storage.session.get(["pending", "failed"]);
+  return { pending: data.pending || {}, failed: data.failed || {} };
+}
+
+// True only if the tab that queued this block still holds the job.
+async function isAlive(owner, handle) {
+  if (!owner) return false;
+  try {
+    const resp = await chrome.tabs.sendMessage(
+      owner.tabId,
+      { type: "has_job", handle },
+      { documentId: owner.documentId },
+    );
+    return !!resp?.has;
+  } catch {
+    return false; // tab closed, reloaded or navigated away
+  }
+}
+
+function dropQueued(store, handle) {
+  store.log = store.log.filter((e) => !(e.handle === handle && e.status === "queued"));
+}
+
+async function prunePending(store, pending) {
+  for (const [handle, owner] of Object.entries(pending)) {
+    if (!(await isAlive(owner, handle))) delete pending[handle];
+  }
+  store.log = store.log.filter((e) => e.status !== "queued" || Object.hasOwn(pending, e.handle));
+}
+
+async function writeStore(store, pending) {
+  if (pending) {
+    store.queue_len = Object.keys(pending).length;
+    await chrome.storage.session.set({ pending });
+  }
   await chrome.storage.local.set({ [STORAGE_KEY]: store });
   updateBadge(store);
 }
@@ -118,29 +157,66 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== "string") return false;
 
   enqueue(async () => {
     const call = await getEngine();
     const store = await readStore(call);
 
+    const { pending, failed } = await readSession();
+
     if (msg.type === "get_state") {
-      updateBadge(store);
+      await prunePending(store, pending);
+      await writeStore(store, pending);
       return { ok: true, store };
     }
 
     if (msg.type === "eval_tweet") {
+      const handle = String(msg.candidate?.handle || "").toLowerCase();
+      const queued = await isAlive(pending[handle], handle);
+      if (!queued) {
+        delete pending[handle];
+        dropQueued(store, handle);
+      }
       const resp = call(OP.EVAL_TWEET, { store, candidate: msg.candidate });
       if (!resp) return { ok: false, error: "eval_failed" };
-      await writeStore(resp.store);
-      return { ok: true, decision: resp.decision };
+      const d = resp.decision;
+      if (d.action === "block") {
+        if (queued || failed[d.handle] >= MAX_FAILURES) {
+          // The log may have been cleared, or the block keeps failing.
+          dropQueued(resp.store, d.handle);
+          d.action = d.hide ? "hide_only" : "ignore";
+          d.reason = queued ? "already_queued" : "gave_up";
+        } else {
+          pending[d.handle] = { tabId: sender.tab.id, documentId: sender.documentId };
+        }
+      }
+      await writeStore(resp.store, pending);
+      return { ok: true, decision: d };
+    }
+
+    // Asked right before each block: settings may have changed since queueing.
+    if (msg.type === "may_block") {
+      const cfg = store.settings;
+      const allowed = cfg.enabled && !cfg.dry_run && !cfg.allowlist.includes(msg.handle);
+      if (!allowed) {
+        delete pending[msg.handle];
+        dropQueued(store, msg.handle);
+        await writeStore(store, pending);
+      }
+      return { ok: true, allowed };
     }
 
     if (msg.type === "record_outcome") {
       const next = call(OP.RECORD_OUTCOME, { store, outcome: msg.outcome });
       if (!next) return { ok: false, error: "outcome_failed" };
-      await writeStore(next);
+      const handle = msg.outcome.handle;
+      delete pending[handle];
+      if (msg.outcome.status === "failed") failed[handle] = (failed[handle] || 0) + 1;
+      else delete failed[handle];
+      await chrome.storage.session.set({ failed });
+      await writeStore(next, pending);
       return { ok: true, store: next };
     }
 

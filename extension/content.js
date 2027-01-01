@@ -12,9 +12,11 @@
   const X_BEARER =
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 
-  const seenArticles = new WeakSet();
-  const seenKeys = new Set();
+  let seenArticles = new WeakSet();
+  // tweet key -> collapse label (null: evaluated, nothing to collapse)
+  const seenKeys = new Map();
   const queue = [];
+  let current = null;
   let draining = false;
   let backoffMs = 0;
 
@@ -187,8 +189,15 @@
     return { ok: false, reason: `http_${resp.status}` };
   }
 
+  // X recycles timeline nodes, so only click in an article that still shows
+  // the account we mean to block.
+  function findArticle(job) {
+    const all = [job.article, ...document.querySelectorAll('article[data-testid="tweet"]')];
+    return all.find((a) => a.isConnected && extractTweet(a)?.handle.toLowerCase() === job.handle);
+  }
+
   async function blockViaDom(article) {
-    if (!article || !article.isConnected) return { ok: false, reason: "detached" };
+    if (!article) return { ok: false, reason: "detached" };
     const caret = article.querySelector('[data-testid="caret"]');
     if (!caret) return { ok: false, reason: "no_caret" };
 
@@ -225,8 +234,59 @@
     });
   }
 
-  function reportQueueLen() {
-    send({ type: "cmd", payload: { kind: "set_queue_len", flag: false, text: "", num: queue.length } });
+  const MAX_RATE_LIMIT_RETRIES = 5;
+
+  async function runJob(job) {
+    if (backoffMs > 0) await sleep(backoffMs);
+
+    const gate = await send({ type: "may_block", handle: job.handle });
+    if (!gate.allowed) {
+      seenKeys.delete(job.key);
+      return;
+    }
+
+    let res;
+    try {
+      res = await blockViaApi(job.handle);
+    } catch (err) {
+      res = { ok: false, reason: String(err) };
+    }
+
+    if (res.rateLimited) {
+      backoffMs = Math.min(backoffMs ? backoffMs * 2 : 15000, 120000);
+      job.retries = (job.retries || 0) + 1;
+      if (job.retries <= MAX_RATE_LIMIT_RETRIES) {
+        queue.unshift(job);
+        return;
+      }
+    } else {
+      backoffMs = 0;
+    }
+
+    if (!res.ok && !res.rateLimited) {
+      const domRes = await blockViaDom(findArticle(job));
+      if (domRes.ok) res = domRes;
+      else res = { ok: false, reason: `${res.reason} / ${domRes.reason}` };
+    }
+
+    if (res.ok && job.hide) {
+      seenKeys.set(job.key, "blocked");
+      collapseTweet(job.article, job.handle, "blocked");
+    }
+
+    await send({
+      type: "record_outcome",
+      outcome: {
+        handle: job.handle,
+        tweet_id: job.tweetId,
+        snippet: job.snippet,
+        status: res.ok ? "blocked" : "failed",
+        ts: nowLabel(),
+        detail: res.ok ? res.method : res.reason,
+      },
+    });
+
+    await sleep(job.delayMs || 1500);
   }
 
   async function drainQueue() {
@@ -234,57 +294,25 @@
     draining = true;
     try {
       while (queue.length > 0) {
-        const job = queue.shift();
-        reportQueueLen();
-
-        if (backoffMs > 0) {
-          await sleep(backoffMs);
-        }
-
-        let res;
-        try {
-          res = await blockViaApi(job.handle);
-        } catch (err) {
-          res = { ok: false, reason: String(err) };
-        }
-
-        if (!res.ok && res.rateLimited) {
-          backoffMs = Math.min(backoffMs ? backoffMs * 2 : 15000, 120000);
-          queue.unshift(job);
-          reportQueueLen();
-          continue;
-        }
-
-        if (!res.ok) {
-          const domRes = await blockViaDom(job.article);
-          if (domRes.ok) res = domRes;
-          else res = { ok: false, reason: `${res.reason} / ${domRes.reason}` };
-        }
-
-        backoffMs = 0;
-        if (res.ok && job.hide) {
-          collapseTweet(job.article, job.handle, "blocked");
-        }
-
-        await send({
-          type: "record_outcome",
-          outcome: {
-            handle: job.handle,
-            tweet_id: job.tweetId,
-            snippet: job.snippet,
-            status: res.ok ? "blocked" : "failed",
-            ts: nowLabel(),
-            detail: res.ok ? res.method : res.reason,
-          },
+        // One block at a time across all tabs, so the delay and the 429
+        // backoff limit the account's rate, not each tab's.
+        await navigator.locks.request("bloodblock-drain", async () => {
+          current = queue.shift();
+          await runJob(current);
+          current = null;
         });
-
-        await sleep(job.delayMs || 1500);
       }
     } finally {
+      current = null;
       draining = false;
-      reportQueueLen();
     }
   }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type !== "has_job") return;
+    const jobs = current ? [current, ...queue] : queue;
+    sendResponse({ has: jobs.some((j) => j.handle === msg.handle) });
+  });
 
   async function inspectArticle(article) {
     if (seenArticles.has(article)) return;
@@ -292,10 +320,16 @@
     if (!info) return;
     seenArticles.add(article);
 
-    const key = info.tweetId ? `${info.handle}:${info.tweetId}` : `${info.handle}:${info.text.slice(0, 64)}`;
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    if (seenKeys.size > 4000) seenKeys.clear();
+    const handle = info.handle.toLowerCase();
+    const key = info.tweetId ? `${handle}:${info.tweetId}` : `${handle}:${info.text.slice(0, 64)}`;
+    if (seenKeys.has(key)) {
+      // X rebuilt the node: collapse it again without re-evaluating.
+      const label = seenKeys.get(key);
+      if (label) collapseTweet(article, handle, label);
+      return;
+    }
+    if (seenKeys.size >= 4000) seenKeys.clear();
+    seenKeys.set(key, null);
 
     const resp = await send({
       type: "eval_tweet",
@@ -308,13 +342,17 @@
         ts: nowLabel(),
       },
     });
-    if (!resp?.ok || !resp.decision) return;
+    if (!resp?.ok || !resp.decision) {
+      // Retry on a later scan.
+      seenKeys.delete(key);
+      seenArticles.delete(article);
+      return;
+    }
 
     const d = resp.decision;
     if (d.action === "block") {
-      // Collapse after blocking if we might need the DOM menu fallback; for
-      // already-hidden or dry-run tweets, collapse immediately.
       queue.push({
+        key,
         handle: d.handle,
         tweetId: info.tweetId,
         snippet: d.snippet,
@@ -322,14 +360,36 @@
         hide: d.hide,
         article,
       });
-      reportQueueLen();
       drainQueue();
-    } else if (d.action === "dry_run" && d.hide) {
-      collapseTweet(article, d.handle, "would block (dry run)");
-    } else if (d.action === "hide_only" && d.hide) {
-      collapseTweet(article, d.handle, "blocked");
+      return;
+    }
+
+    let label = null;
+    if (d.hide && d.action === "dry_run") label = "would block (dry run)";
+    else if (d.hide && d.action === "hide_only") {
+      if (d.reason === "already_queued") label = "queued to block";
+      else if (d.reason === "gave_up") label = "could not block";
+      else label = "blocked";
+    }
+    if (label) {
+      seenKeys.set(key, label);
+      collapseTweet(article, d.handle, label);
     }
   }
+
+  // A settings change makes every earlier decision stale: expand and rescan.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    const change = changes.bloodblock_store;
+    if (area !== "local" || !change) return;
+    if (JSON.stringify(change.oldValue?.settings) === JSON.stringify(change.newValue?.settings)) return;
+    document.querySelectorAll("[data-bloodblock-bar] button").forEach((b) => b.click());
+    document
+      .querySelectorAll("[data-bloodblock-hidden]")
+      .forEach((a) => delete a.dataset.bloodblockHidden);
+    seenKeys.clear();
+    seenArticles = new WeakSet();
+    scan();
+  });
 
   function scan() {
     const articles = document.querySelectorAll('article[data-testid="tweet"]');
